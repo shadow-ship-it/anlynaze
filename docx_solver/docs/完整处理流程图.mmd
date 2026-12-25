@@ -1,0 +1,63 @@
+flowchart TD
+    IN["输入文件 / 目录"] --> DC["doc_check 检测<br/>归档 ok / issues / unsupported<br/>输出问题类别与位置（唯一处理输入）"]
+    DC --> KIND{"文件类型"}
+
+    KIND -->|".doc / .wps"| LEGACY["现有链路：doc2pdf → doc2llm<br/>（UOS 无 COM 受限，另行处理）"]
+    KIND -->|"Excel"| EXCEL["现有链路：Excel 清理"]
+    KIND -->|"PPT / 图片"| IMGPPT["现有链路：问题文件转 PDF→Word"]
+    KIND -->|"压缩包"| ZIP["解压成员，按类型分流"]
+    KIND -->|"不支持"| UNSUP["unsupported 原样归档"]
+    KIND -->|"无问题"| OK["ok 原样归档"]
+    KIND -->|".docx"| DOCX_IN["进入 docx 版本链（全程不用 MinerU）"]
+    KIND -->|".pdf"| PDF_IN["进入 PDF 基线分类<br/>统一事实源：pymupdf pdf_facts"]
+
+    subgraph DOCX["docx 分支：版本链，未处理部分继承上一版（无 MinerU）"]
+        DOCX_IN --> DBITS["派生问题位<br/>H=heading_as_body I=word_images<br/>T=nested_table / cross_page_table"]
+        DBITS --> DV0["v0：原始 docx（只读基线）"]
+        DV0 --> DT{"T 位启用？"}
+        DT -->|"否"| DT_SKIP["跳过，沿用 v0"]
+        DT -->|"是"| DV1["v1 表格趟（纯 Python，0 模型调用）<br/>嵌套表导出、合并格规范、跨页表首行 tblHeader<br/>只改 w:tbl 节点，保留单元格内图片"]
+        DT_SKIP --> DI{"I 位启用？"}
+        DV1 --> DI
+        DI -->|"否"| DI_SKIP["跳过"]
+        DI -->|"是"| DV2["v2 图片趟（视觉 LLM）<br/>原图导出、EMF/WMF 转 PNG、媒体去重<br/>OCR+摘要，原位保留图片并插入带来源标记段落<br/>整页扫描图：同次分类；文字/表格/混合原位替换"]
+        DI_SKIP --> DH{"H 位启用？"}
+        DV2 --> DH
+        DH -->|"否"| DH_SKIP["跳过"]
+        DH -->|"是"| DV3["v3 标题趟（目录代码优先 + 文本级 LLM）<br/>仅复核 H 候选并定级，原位改样式/大纲级别<br/>跳过表格内文字与前面趟生成的段落"]
+        DH_SKIP --> DCHK["每趟后 doc_check 复查<br/>写 manifest：变更元素、调用数、问题数变化"]
+        DV3 --> DQ{"标题趟质量门<br/>doc_check 复查通过？"}
+        DQ -->|"通过"| DCHK
+        DQ -->|"不通过"| DROLL["不采纳该版：保留 v_prev 原样<br/>调整提示词/参数重跑，或记录不处理原因<br/>（不转 PDF、不走 MinerU）"]
+        DROLL --> DCHK
+        DCHK --> DOUT["最终 docx = 最后一个未被否决的版本"]
+    end
+
+    subgraph PDF["PDF 分支：按页选基线（A 代码 / B 先 M 后 VLM 兜底） + 版本链，最终产物 docx"]
+        PDF_IN --> PBITS["问题位<br/>H=heading_as_body I=pdf_images<br/>T=nested_table / cross_page_table<br/>辅助标记：scanned_pdf / landscape_pdf"]
+        PBITS --> GATE["逐页基线门禁 G1~G6（纯 CPU，复用 extract_layout / pdf_facts）<br/>G1 文本层/OCR层/乱码  G2 旋转/竖排/多栏<br/>G3 表格：无文字层/嵌套/跨页/单元格图/非框线/表头歧义<br/>G4 公式与矢量叠加  G5 标题结构(soft) G6 表单/批注/OCG"]
+        GATE --> ROUTE{"该页任一 hard 门禁失败？"}
+        ROUTE -->|"否 → A 页"| PAGE_A["代码基线<br/>文本层重建 + 带合并格代码表格 + 图块裁剪占位<br/>（G5 soft 触发 force_heading_pass）"]
+        ROUTE -->|"是 → B 页"| PAGE_M["M 路径（仅 B 页，默认关闭 opt-in）<br/>MinerU 独立服务解析：版面 + OCR + 表格 HTML<br/>产物经 pdf_facts 坐标对齐"]
+        PAGE_M --> MQ{"M 质量门 / doc_check 复查通过？"}
+        MQ -->|"通过"| PAGE_M_OK["采用 M 产物作为该页基线块"]
+        MQ -->|"不通过 / 服务不可用"| PAGE_B["VLM 兜底：现有页级 hybrid/vision 调用<br/>一次产出该页标题/图片/表格全部块"]
+        PAGE_A --> AGG["文档级聚合：全 A / 混合 / 全 B<br/>路线、M/VLM 来源与证据写 routing.json"]
+        PAGE_M_OK --> AGG
+        PAGE_B --> AGG
+        AGG --> PV0["v0 基线 docx<br/>A 页代码块 + B 页（M 或 VLM）块，块带来源标记"]
+        PV0 --> PT{"A 页存在模型表格区域？<br/>（T3~T9：非框线/三线/嵌套/单元格含图/表头待定）"}
+        PT -->|"否"| PT_SKIP["跳过"]
+        PT -->|"是"| PV1["v1 模型表格趟<br/>区域裁剪二次识别 + 跨页续表合并（文档级）<br/>cell 图片由表格与图片趟协作"]
+        PT_SKIP --> PI{"存在未处理图区域？<br/>（不含扫描页，扫描页已在 v0 整页识别）"}
+        PV1 --> PI
+        PI -->|"否"| PI_SKIP["跳过"]
+        PI -->|"是"| PV2["v2 图片趟（视觉 LLM）<br/>渲染裁剪 + OCR/摘要，回填 FigureBlock<br/>截图表格/公式图按内容类型分流"]
+        PI_SKIP --> PH{"A 页需要标题复核<br/>或 G5 触发？"}
+        PV2 --> PH
+        PH -->|"否"| PH_SKIP["跳过（B 页标题已在 v0 产出）"]
+        PH -->|"是"| PV3["v3 标题趟（文本级 LLM，低成本）<br/>仅复核 A 页标题候选并定级，可结合目录校准"]
+        PH_SKIP --> PCHK["每趟后 doc_check 复查<br/>写 manifest 与块级 diff"]
+        PV3 --> PCHK
+        PCHK --> PDONE["最终 docx = 最后一个执行的版本"]
+    end
