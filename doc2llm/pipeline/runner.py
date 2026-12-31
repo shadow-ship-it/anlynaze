@@ -6,13 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-import pymupdf
-
 from doc2llm.cache import PageCache, SummaryCache
 from doc2llm.config import Config, parse_page_spec
 from doc2llm.document import align_page, demote_body_like_headings
 from doc2llm.document.assembly import build_document
 from doc2llm.document.headings import promote_document_title
+from doc2llm.document.image_headings import apply_image_heading_plan_b
 from doc2llm.docx_writer import DocxWriter
 from doc2llm.exceptions import (
     LLMCallError,
@@ -20,6 +19,7 @@ from doc2llm.exceptions import (
     PageProcessError,
     SchemaValidationError,
 )
+from doc2llm.formats import open_input_documents
 from doc2llm.fsutil import existing_file_within, prepare_dir
 from doc2llm.llm_client.client import LLMClient
 from doc2llm.llm_client.parser import FigureSummary
@@ -93,13 +93,13 @@ class Pipeline(
         setup_logging(self.run_dir, cfg.verbose)
 
         try:
-            self.doc = pymupdf.open(str(cfg.pdf_path))
+            self.doc = open_input_documents(cfg.all_input_paths)
         except Exception as exc:
-            raise PDFParseError(f"无法打开 PDF: {exc}") from exc
+            raise PDFParseError(f"无法打开输入文件: {exc}") from exc
         if self.doc.needs_pass:
             raise PDFParseError("PDF 已加密，M1 暂不支持解密")
         if self.doc.page_count < 1:
-            raise PDFParseError("PDF 没有可用页面")
+            raise PDFParseError("输入文件没有可用页面")
 
         self.page_numbers = (
             parse_page_spec(cfg.pages, self.doc.page_count)
@@ -353,6 +353,18 @@ class Pipeline(
             )
             return PipelineResult(workdir=self.run_dir, summary_json=summary_path)
 
+        plan_b_applied = False
+        if self._image_transcribe_only():
+            with self.timer.stage("headings"):
+                apply_image_heading_plan_b(
+                    results,
+                    layouts,
+                    warnings=self.warnings,
+                    client=self.client,
+                    stats=self.stats,
+                )
+            plan_b_applied = True
+
         with self.timer.stage("document"):
             document = build_document(
                 results,
@@ -361,6 +373,7 @@ class Pipeline(
                 self.doc.page_count,
                 toc_entries=toc_entries,
                 toc_pages=toc_pages,
+                fuse_headings=not plan_b_applied,
             )
             if self.cfg.title_heading:
                 promote_document_title(

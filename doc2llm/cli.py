@@ -40,11 +40,11 @@ from doc2llm.split import parse_heading_levels
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="doc2llm",
-        description="使用多模态大模型把 PDF 转为结构化 Word 文档，"
+        description="使用多模态大模型把 PDF/图片转为结构化 Word 文档，"
                     "并在目录模式下同时清理 Excel 合并单元格",
         epilog="免 Python 可执行文件还支持子命令：doc2llm preflight ... / doc2llm split ...",
     )
-    parser.add_argument("pdf", type=Path, help="输入 PDF 文件或包含 PDF 的目录")
+    parser.add_argument("pdf", type=Path, help="输入 PDF/图片文件或包含 PDF/图片的目录")
     parser.add_argument(
         "-o",
         "--output",
@@ -96,6 +96,12 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="把同一页型的连续多页合并为一次模型调用，便于合并跨页段落；默认读取 DOC2LLM_BATCH_PAGES",
+    )
+    parser.add_argument(
+        "--merge-images",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="目录输入时把同一目录下的所有图片合并为一个多页 Word（默认关闭，读取 DOC2LLM_MERGE_IMAGES）",
     )
     parser.add_argument(
         "--max-input-tokens",
@@ -248,6 +254,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="把首页第一个居中加粗标题设为 0 级（写成 WPS「标题」样式，字号比标题 1 大 2 号），首页是目录时顺延到第一个非目录页；默认读取 DOC2LLM_TITLE_HEADING",
     )
     parser.add_argument(
+        "--image-heading-plan-b",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "图片输入启用方案 B 标题识别：视觉模型只转写/提取版面，"
+            "再按目录优先、纯规则推断、灰区大模型兜底的顺序识别标题；"
+            "默认读取 DOC2LLM_IMAGE_HEADING_PLAN_B（默认开启）"
+        ),
+    )
+    parser.add_argument(
         "--code-table-html",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -356,6 +372,9 @@ def _config_values(args: argparse.Namespace) -> Dict[str, object]:
         "max_image_side": _pick_int(args.max_image_side, "MAX_IMAGE_SIDE", 2048),
         "pages": _pick_str(args.pages, "PAGES"),
         "batch_pages": _pick_bool(args.batch_pages, "BATCH_PAGES", True),
+        "merge_images": _pick_bool(
+            args.merge_images, "MERGE_IMAGES", False
+        ),
         "max_input_tokens": _pick_int(
             args.max_input_tokens, "MAX_INPUT_TOKENS", 32000
         ),
@@ -393,6 +412,11 @@ def _config_values(args: argparse.Namespace) -> Dict[str, object]:
         ),
         "title_heading": _pick_bool(
             args.title_heading, "TITLE_HEADING", False
+        ),
+        "image_heading_plan_b": _pick_bool(
+            getattr(args, "image_heading_plan_b", None),
+            "IMAGE_HEADING_PLAN_B",
+            True,
         ),
         "code_table_html": _pick_bool(
             args.code_table_html, "CODE_TABLE_HTML", False
@@ -532,7 +556,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             if not pdfs and not workbooks:
                 raise ConfigError(
-                    f"目录中没有可处理的 PDF/Excel 文件: {args.pdf}"
+                    f"目录中没有可处理的 PDF/图片/Excel 文件: {args.pdf}"
                 )
             if common["preflight"]:
                 if pdfs:
@@ -555,7 +579,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 excel_sheets = parse_sheet_names(args.excel_sheet)
 
             log.info(
-                "开始批量处理 {} 个 PDF、{} 个 Excel：并发={}，递归={}，批量目录={}",
+                "开始批量处理 {} 个 PDF/图片、{} 个 Excel：并发={}，递归={}，批量目录={}",
                 len(pdfs),
                 len(workbooks),
                 jobs,

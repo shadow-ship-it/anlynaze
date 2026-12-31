@@ -31,5 +31,11 @@ class RunStats:
     figure_failures: int = 0
     table_decompose_calls: int = 0
     table_decompose_failures: int = 0
+    heading_toc_headings: int = 0
+    heading_rule_headings: int = 0
+    heading_llm_headings: int = 0
+    heading_gray_blocks: int = 0
+    heading_llm_calls: int = 0
+    image_heading_plan_b_applied: bool = False
 
 

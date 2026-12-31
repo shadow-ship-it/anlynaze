@@ -11,8 +11,10 @@
    - 压缩包内的问题成员依据 ``inspection_report.json`` 与 ``zipfile/``
      解压目录定位，复制到 ``<压缩包相对路径>/<成员相对路径>``。
 3. 以 ``doc2pdf_input/`` 为输入运行 doc2pdf（``--mode llm``），
-   输出到 ``<outdir>/doc2pdf_output/``。
-4. 以 ``doc2pdf_output/`` 为输入运行 doc2llm：其中的 PDF 转成 Word
+   输出到 ``<outdir>/doc2pdf_output/``。jpg/png 等图片不进入
+   ``doc2pdf_input/``，而是直接复制到 ``doc2pdf_output/`` 并记录在
+   ``direct_images.json``，跳过 doc2pdf 阶段。
+4. 以 ``doc2pdf_output/`` 为输入运行 doc2llm：其中的 PDF 与图片转成 Word
    （输出到 ``<outdir>/doc2llm_output/word/``），Excel 工作簿执行清理
    （输出到 ``<outdir>/doc2llm_output/excel/``），运行产物在
    ``<outdir>/doc2llm_work/``。其他原样复制的文件会被忽略。
@@ -50,6 +52,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import doc_check
 from doc2pdf.constants import is_archive_name
+from doc2llm.formats import IMAGE_SUFFIXES as DIRECT_IMAGE_SUFFIXES
 from ingestion.detection import real_format_detection_enabled
 from file_parser import (
     PdfSolverConfig,
@@ -74,12 +77,14 @@ FINAL_DIR_NAME = "final_output"
 STATE_NAME = "workflow_state.json"
 RESUME_INPUT_NAME = ".workflow_resume_input"
 RESUME_OUTPUT_NAME = ".workflow_resume_output"
+DIRECT_IMAGE_MANIFEST_NAME = "direct_images.json"
 STATE_VERSION = 1
 
 REPORT_XLSX_NAME = "inspection_report.xlsx"
 ISSUES_SHEET = doc_check.REPORT_SHEETS[0][0]
 ISSUE_METRICS_SHEET = "问题统计"
 DOC2PDF_COLUMNS = ("doc2pdf状态", "doc2pdf输出", "doc2pdf错误")
+DOC2PDF_IMAGE_STATUS = "跳过（图片直通）"
 DOC2LLM_COLUMNS = ("doc2llm状态", "doc2llm输出", "doc2llm错误")
 FINAL_COLUMN = "最终路径"
 DOCX_ROUTE_LABEL = "docx版本链"
@@ -177,17 +182,24 @@ def _report_input_index(report: dict) -> Dict[str, Path]:
     return original_by_rel
 
 
+def _is_direct_image(name: Any) -> bool:
+    return Path(str(name or "")).suffix.lower() in DIRECT_IMAGE_SUFFIXES
+
+
 def prepare_input_dir(issues_dir: Path, report_path: Path,
                       dest: Path,
                       index: Optional[Dict[str, Path]] = None,
                       skip_docx: bool = False,
-                      skip_pdf: bool = False) -> Tuple[int, int]:
+                      skip_pdf: bool = False,
+                      skip_images: bool = False) -> Tuple[int, int]:
     """组装 doc2pdf 输入目录，返回 (issues 顶层问题文件数, 压缩包内问题成员数)。
 
     ``index`` 不为空时填充 ``输入相对路径 -> 报告中的源文件``，用于后续把
     doc2pdf / doc2llm 结果写回检测报告。
     ``skip_docx`` 为真时排除问题 .docx（交给 DOCX 版本链分支处理）。
     ``skip_pdf`` 为真时排除问题 .pdf（交给 PDF 版本链分支处理）。
+    ``skip_images`` 为真时排除 jpg/png 等图片（直接交给 doc2llm，不经过
+    doc2pdf），但仍把图片登记到 ``index``，供后续回填和最终目录整理。
     """
     dest.mkdir(parents=True, exist_ok=True)
     used: set = set()
@@ -218,6 +230,11 @@ def prepare_input_dir(issues_dir: Path, report_path: Path,
                 continue
             if skip_pdf and suffix == ".pdf":
                 continue
+            if skip_images and _is_direct_image(item.name):
+                if index is not None:
+                    rel = item.relative_to(issues_dir).as_posix()
+                    index[rel] = original_by_rel.get(rel, item)
+                continue
             place(item, item.relative_to(issues_dir).parts)
             top_files += 1
 
@@ -247,6 +264,16 @@ def prepare_input_dir(issues_dir: Path, report_path: Path,
             if skip_docx and member_suffix == ".docx":
                 continue
             if skip_pdf and member_suffix == ".pdf":
+                continue
+            if skip_images and _is_direct_image(
+                    src or member.get("relative") or ""):
+                src_path = Path(src)
+                if not src_path.is_file():
+                    LOG.warning("压缩包问题成员已不存在，跳过: %s", src)
+                    continue
+                if index is not None:
+                    rel = "/".join(parts)
+                    index[rel] = original_by_rel.get(rel, src_path)
                 continue
             src_path = Path(src)
             if not src_path.is_file():
@@ -641,8 +668,9 @@ def _doc2llm_complete(pdf_out: Path, llm_work: Path,
 
     done_pdf = set()
     for item in summary.get("items") or []:
-        rel = _posix(item.get("source"))
-        if rel and item.get("status") == "ok" and has_output(item.get("docx")):
+        if item.get("status") != "ok" or not has_output(item.get("docx")):
+            continue
+        for rel in _summary_member_rels(item):
             done_pdf.add(rel)
     done_excel = set()
     for item in summary.get("excel_items") or []:
@@ -749,6 +777,169 @@ def _save_workbook(workbook, path: Path) -> None:
             pass
 
 
+def _manifest_relative_outputs(pdf_out: Path) -> set:
+    manifest = _read_json(Path(pdf_out) / "manifest.json") or {}
+    outputs = set()
+    for artifact in manifest.get("artifacts") or []:
+        rel = _posix(artifact.get("relative_output")).strip("/")
+        if rel:
+            outputs.add(rel)
+    return outputs
+
+
+def _summary_member_rels(item: dict) -> List[str]:
+    """返回 doc2llm 汇总项覆盖的所有输入相对路径（合并图片组含全部成员）。"""
+    rels: List[str] = []
+    raw_members = item.get("members")
+    if isinstance(raw_members, list):
+        for value in raw_members:
+            rel = _posix(value).strip("/")
+            if rel and rel not in rels:
+                rels.append(rel)
+    source = _posix(item.get("source")).strip("/")
+    if source and source not in rels:
+        rels.insert(0, source)
+    return rels
+
+
+def _direct_image_inputs(input_index: Dict[str, Path]) -> Dict[str, Path]:
+    images: Dict[str, Path] = {}
+    for rel, source in (input_index or {}).items():
+        rel_posix = _posix(rel).lstrip("/")
+        if rel_posix and _is_direct_image(rel_posix):
+            images[rel_posix] = Path(source)
+    return images
+
+
+def _read_direct_image_manifest(pdf_out: Path) -> Optional[Dict[str, Path]]:
+    data = _read_json(Path(pdf_out) / DIRECT_IMAGE_MANIFEST_NAME)
+    if not isinstance(data, dict) or not isinstance(data.get("images"), list):
+        return None
+    images: Dict[str, Path] = {}
+    for item in data.get("images") or []:
+        if not isinstance(item, dict):
+            continue
+        rel = _posix(item.get("relative")).strip("/")
+        source = item.get("source")
+        if rel and source:
+            images[rel] = Path(str(source))
+    return images
+
+
+def _load_direct_images(pdf_out: Path,
+                        input_index: Dict[str, Path],
+                        input_dir: Optional[Path] = None) -> Dict[str, Path]:
+    """读取已直通到 doc2llm 输入目录的图片映射，旧产物回退到索引。"""
+    staged = _read_direct_image_manifest(pdf_out)
+    if staged is not None:
+        return staged
+    images = _direct_image_inputs(input_index)
+    if input_dir is not None:
+        # 旧流程中图片可能确实进入了 doc2pdf_input 并被转换，不能当成直通图片。
+        input_root = Path(input_dir)
+        images = {
+            rel: source for rel, source in images.items()
+            if not (input_root / Path(*_rel_parts(rel))).exists()
+        }
+    return images
+
+
+def _stage_direct_images(images: Dict[str, Path], pdf_out: Path,
+                         reserved: Optional[set] = None) -> Dict[str, Path]:
+    """把图片直接复制到 doc2llm 输入根目录并记录映射。
+
+    图片不经过 doc2pdf，直接以原相对路径出现在 doc2llm 输入目录中；
+    若与 doc2pdf 产物同名则追加序号避免覆盖。重新执行时会清理上次直通
+    的残留文件，避免已被检测报告移除的旧图片继续进入 doc2llm。
+    """
+    pdf_out = Path(pdf_out)
+    old_images = _read_direct_image_manifest(pdf_out)
+    if not images and old_images is None:
+        return {}
+
+    reserved = set(reserved or ())
+    used: set = set()
+    staged: Dict[str, Path] = {}
+    old_images = old_images or {}
+    source_paths = set()
+    for value in images.values():
+        try:
+            source_paths.add(Path(value).resolve())
+        except OSError:
+            pass
+    pdf_out.mkdir(parents=True, exist_ok=True)
+
+    for rel in sorted(images, key=doc_check.natural_key):
+        parts = _rel_parts(rel)
+        if not parts:
+            LOG.warning("直通图片路径不安全，已跳过: %s", rel)
+            continue
+        source = Path(images[rel])
+        if not source.is_file():
+            LOG.warning("直通图片已不存在，跳过: %s", source)
+            continue
+        rel_safe = "/".join(parts)
+        if rel_safe in reserved or rel_safe in used:
+            target_rel = _unique_relative_output(rel_safe, reserved | used)
+        else:
+            target_rel = rel_safe
+        target = pdf_out / Path(target_rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if not (target.exists()
+                    and target.resolve() == source.resolve()):
+                shutil.copy2(str(source), str(target))
+        except OSError as exc:
+            LOG.warning("复制直通图片失败 %s -> %s: %s",
+                        source, target, exc)
+            continue
+        staged[target_rel] = source
+        used.add(target_rel)
+
+    # 清理上次记录、本次已不再需要的直通图片与映射文件。
+    for rel in old_images:
+        if rel in staged:
+            continue
+        parts = _rel_parts(rel)
+        if not parts:
+            continue
+        stale = pdf_out / Path(*parts)
+        try:
+            if stale.resolve() in source_paths:
+                continue
+        except OSError:
+            pass
+        if stale.is_file():
+            try:
+                stale.unlink()
+            except OSError as exc:
+                LOG.warning("清理旧直通图片失败 %s: %s", stale, exc)
+
+    manifest_path = pdf_out / DIRECT_IMAGE_MANIFEST_NAME
+    if staged:
+        _write_json_atomic(
+            manifest_path,
+            {"images": [
+                {"relative": rel, "source": str(source)}
+                for rel, source in sorted(staged.items())
+            ]},
+        )
+    elif manifest_path.is_file():
+        try:
+            manifest_path.unlink()
+        except OSError as exc:
+            LOG.warning("清理直通图片清单失败 %s: %s", manifest_path, exc)
+    return staged
+
+
+def _sync_direct_images(images: Dict[str, Path], pdf_out: Path) -> Dict[str, Path]:
+    """有直通图片或存在旧清单时同步 doc2llm 输入目录。"""
+    if images or _read_direct_image_manifest(pdf_out) is not None:
+        return _stage_direct_images(
+            images, pdf_out, _manifest_relative_outputs(pdf_out))
+    return {}
+
+
 def record_doc2pdf_results(xlsx_path: Path, pdf_out: Path, input_dir: Path,
                            input_index: Dict[str, Path]) -> Dict[str, Path]:
     """把 doc2pdf 结果写入问题行。
@@ -766,12 +957,12 @@ def record_doc2pdf_results(xlsx_path: Path, pdf_out: Path, input_dir: Path,
     if _ensure_columns(ws, headers, DOC2PDF_COLUMNS, widths):
         _default_status(ws, headers["doc2pdf状态"])
 
+    row_map = _rows_by_source(ws, headers)
+    status_col = headers["doc2pdf状态"]
+    out_col = headers["doc2pdf输出"]
+    err_col = headers["doc2pdf错误"]
     manifest = _read_json(pdf_out / "manifest.json")
     if manifest is not None:
-        row_map = _rows_by_source(ws, headers)
-        status_col = headers["doc2pdf状态"]
-        out_col = headers["doc2pdf输出"]
-        err_col = headers["doc2pdf错误"]
         input_root = Path(input_dir).resolve()
 
         def resolve_source(src: str) -> Tuple[Optional[str], Optional[Path]]:
@@ -811,6 +1002,16 @@ def record_doc2pdf_results(xlsx_path: Path, pdf_out: Path, input_dir: Path,
                 ws.cell(row, status_col, "失败")
                 ws.cell(row, out_col, "")
                 ws.cell(row, err_col, str(error.get("error") or ""))
+
+    # 图片直通 doc2llm，不经过 doc2pdf：报告里标记为跳过，并加入输出映射。
+    for rel, original in _load_direct_images(
+            pdf_out, input_index, input_dir).items():
+        key = _norm_key(original)
+        for row in row_map.get(key, []):
+            ws.cell(row, status_col, DOC2PDF_IMAGE_STATUS)
+            ws.cell(row, out_col, "")
+            ws.cell(row, err_col, "")
+        output_map[rel] = original
 
     _save_workbook(workbook, xlsx_path)
     return output_map
@@ -857,8 +1058,7 @@ def record_doc2llm_results(xlsx_path: Path, llm_work: Path,
     excel_results: Dict[str, dict] = {}
     if summary is not None:
         for item in summary.get("items") or []:
-            rel = str(item.get("source") or "").replace("\\", "/")
-            if rel:
+            for rel in _summary_member_rels(item):
                 pdf_results[rel] = item
         for item in summary.get("excel_items") or []:
             rel = str(item.get("source") or "").replace("\\", "/")
@@ -877,7 +1077,7 @@ def record_doc2llm_results(xlsx_path: Path, llm_work: Path,
             status = "跳过"
             output = ""
             error = ""
-            if dpdf_status == "成功":
+            if dpdf_status in ("成功", DOC2PDF_IMAGE_STATUS):
                 rel = rel_by_key.get(key)
                 if rel is None:
                     status = "跳过（非 PDF/Excel）"
@@ -885,7 +1085,7 @@ def record_doc2llm_results(xlsx_path: Path, llm_work: Path,
                     status = "跳过（doc2llm 未运行）"
                 else:
                     suffix = Path(rel).suffix.lower()
-                    if suffix == ".pdf":
+                    if suffix == ".pdf" or suffix in DIRECT_IMAGE_SUFFIXES:
                         item = pdf_results.get(rel)
                         output_value = item.get("docx") if item else None
                     elif suffix in (".xlsx", ".xlsm"):
@@ -1888,8 +2088,9 @@ def _llm_output_index(
     if summary is None:
         return docx_by_pdf, excel_by_rel
     for item in summary.get("items") or []:
-        rel = _posix(item.get("source"))
-        if rel and item.get("status") == "ok" and item.get("docx"):
+        if item.get("status") != "ok" or not item.get("docx"):
+            continue
+        for rel in _summary_member_rels(item):
             docx_by_pdf[rel] = Path(str(item["docx"]))
     for item in summary.get("excel_items") or []:
         rel = _posix(item.get("source"))
@@ -1967,6 +2168,7 @@ def build_final_output(report_path: Path, final_root: Path, pdf_out: Path,
 
     summary = _read_json(Path(llm_work) / "batch_summary.json")
     docx_by_pdf, excel_by_rel = _llm_output_index(summary)
+    report = json.loads(Path(report_path).read_text(encoding="utf-8"))
 
     grouped = _manifest_outputs(pdf_out, input_dir, input_index)
     used: set = set()
@@ -2002,6 +2204,52 @@ def build_final_output(report_path: Path, final_root: Path, pdf_out: Path,
         if paths:
             final_map[key] = paths
 
+    # 直通图片没有 doc2pdf 清单条目：按 doc2llm 汇总里的 docx 输出落盘。
+    # 开启同目录图片合并时，一个汇总项对应多个图片成员，只落一个 docx，
+    # 但每个源图片都映射到同一个最终路径。
+    direct_images = _load_direct_images(pdf_out, input_index, input_dir)
+    report_source_keys = {
+        _norm_key(path) for path in input_index.values()
+    }
+    for item in (summary or {}).get("items") or []:
+        if item.get("status") != "ok" or not item.get("docx"):
+            continue
+        rels = _summary_member_rels(item)
+        if not rels or not all(_is_direct_image(rel) for rel in rels):
+            continue
+        originals: List[Tuple[str, Path]] = []
+        for rel in rels:
+            original = direct_images.get(rel)
+            if original is None:
+                original = input_index.get(rel)
+            if (original is None
+                    or _norm_key(original) not in report_source_keys):
+                originals = []
+                break
+            originals.append((rel, original))
+        word = Path(str(item["docx"]))
+        if not originals or not word.is_file():
+            continue
+        relative_output = _posix(
+            item.get("relative_output")
+        ).strip("/")
+        parts = _rel_parts(relative_output)
+        if not parts:
+            parts = _rel_parts(rels[0])
+            if parts:
+                parts[-1] = str(Path(parts[-1]).with_suffix(".docx"))
+        if not parts:
+            continue
+        target = final_root.joinpath(*parts)
+        copied = _copy_into(word, target, used)
+        if copied is None:
+            continue
+        for _rel, original in originals:
+            key = _norm_key(original)
+            final_map.setdefault(key, [])
+            if copied not in final_map[key]:
+                final_map[key].append(copied)
+
     for key, info in (docx_outputs or {}).items():
         parts = _rel_parts(str((info or {}).get("relative") or ""))
         final_docx = Path(str((info or {}).get("path") or ""))
@@ -2022,7 +2270,6 @@ def build_final_output(report_path: Path, final_root: Path, pdf_out: Path,
             final_map.setdefault(key, [])
             final_map[key].append(copied)
 
-    report = json.loads(Path(report_path).read_text(encoding="utf-8"))
     for item in report.get("files") or []:
         _handle_report_item(item, [], final_root, used, final_map)
     LOG.info("处理后目录: %s（%d 个源文件）", final_root, len(final_map))
@@ -2420,6 +2667,16 @@ def build_parser() -> argparse.ArgumentParser:
                         help="跳过 doc2llm，仅执行 doc_check 与 doc2pdf")
     parser.add_argument("--llm-jobs", type=int, default=None,
                         help="doc2llm 并发 PDF 数（1~16），默认使用 doc2llm 缺省值")
+    parser.add_argument("--merge-images", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="doc2llm 目录输入时把同一目录下的图片合并为一个多页 "
+                             "Word（默认读 DOC2LLM_MERGE_IMAGES 或关闭）")
+    parser.add_argument("--image-heading-plan-b",
+                        action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="图片输入启用方案 B 标题识别（视觉模型只转写，"
+                             "目录优先、规则推断、灰区模型兜底；默认读取 "
+                             "DOC2LLM_IMAGE_HEADING_PLAN_B，缺省开启）")
     parser.add_argument("--table-region-source",
                         choices=("auto", "model", "code"), default=None,
                         help="doc2llm 表格区域来源（默认 auto）；仅在开启表格拆分"
@@ -2518,6 +2775,13 @@ def _llm_argv(args: argparse.Namespace, input_dir: Path,
         argv += ["-j", str(args.llm_jobs)]
     if getattr(args, "table_region_source", None):
         argv += ["--table-region-source", args.table_region_source]
+    if bool(getattr(args, "merge_images", False)):
+        argv.append("--merge-images")
+    plan_b = getattr(args, "image_heading_plan_b", None)
+    if plan_b is not None:
+        argv.append(
+            "--image-heading-plan-b" if plan_b else "--no-image-heading-plan-b"
+        )
     if args.verbose:
         argv.append("-v")
     return argv
@@ -2547,9 +2811,9 @@ def run_doc2llm(args: argparse.Namespace, input_dir: Path,
     pdfs, workbooks = discover_inputs(input_path, recursive=True)
     if not pdfs and not workbooks:
         if strict:
-            LOG.error("doc2llm 输入目录中没有 PDF/Excel: %s", input_path)
+            LOG.error("doc2llm 输入目录中没有 PDF/图片/Excel: %s", input_path)
             return 2
-        LOG.info("doc2llm 输入目录中没有 PDF/Excel，跳过: %s", input_path)
+        LOG.info("doc2llm 输入目录中没有 PDF/图片/Excel，跳过: %s", input_path)
         return 0
     from doc2llm.cli import main as doc2llm_main
 
@@ -2697,8 +2961,9 @@ def _run_pdf_step(args: argparse.Namespace, outdir: Path,
     pdf_enabled = bool(getattr(args, "pdf_version_chain", False))
     top_files, member_files = prepare_input_dir(
         outdir / "issues", report_path, input_dir, input_index,
-        skip_pdf=pdf_enabled)
+        skip_pdf=pdf_enabled, skip_images=True)
     total = top_files + member_files
+    image_inputs = _direct_image_inputs(input_index)
     xlsx_path = outdir / REPORT_XLSX_NAME
     if pdf_enabled:
         LOG.info("=== PDF 版本链处理（--pdf-version-chain）===")
@@ -2710,6 +2975,9 @@ def _run_pdf_step(args: argparse.Namespace, outdir: Path,
             record_pdf_solver_results(xlsx_path, pdf_results)
     if total == 0:
         LOG.warning("检测报告中没有需要转换的问题文件，跳过 doc2pdf")
+        _sync_direct_images(image_inputs, pdf_out)
+        if image_inputs and xlsx_path.is_file():
+            record_doc2pdf_results(xlsx_path, pdf_out, input_dir, input_index)
         _record_doc2pdf_state(
             state, input_dir, pdf_out, _doc2pdf_settings(args))
         _save_state(state_path, state)
@@ -2718,6 +2986,7 @@ def _run_pdf_step(args: argparse.Namespace, outdir: Path,
     LOG.info("=== 转 PDF（doc2pdf --mode llm）===")
     pdf_rc = _run_doc2pdf_step(
         args, outdir, input_dir, pdf_out, state, state_path, total)
+    _sync_direct_images(image_inputs, pdf_out)
     if xlsx_path.is_file():
         record_doc2pdf_results(xlsx_path, pdf_out, input_dir, input_index)
         LOG.info("已回填 doc2pdf 执行结果: %s", xlsx_path)
@@ -2756,8 +3025,13 @@ def _backfill_llm_results(args: argparse.Namespace, outdir: Path,
     pdf_out = outdir / args.pdf_name
     input_dir = outdir / args.input_name
     sources = _manifest_sources(pdf_out)
+    direct_images = _read_direct_image_manifest(pdf_out) or {}
     input_root = Path(input_dir).resolve()
-    if not sources or any(
+    if not sources and not direct_images:
+        LOG.warning("doc2pdf 输入与检测报告抽取目录不一致，"
+                    "跳过 doc2llm 结果回填")
+        return
+    if any(
             _relative_source(source, input_root) is None
             for source in sources):
         LOG.warning("doc2pdf 输入与检测报告抽取目录不一致，"
@@ -2766,6 +3040,13 @@ def _backfill_llm_results(args: argparse.Namespace, outdir: Path,
 
     report = json.loads(report_path.read_text(encoding="utf-8"))
     input_index = _report_input_index(report)
+    if direct_images:
+        report_sources = {_norm_key(path) for path in input_index.values()}
+        if any(_norm_key(source) not in report_sources
+               for source in direct_images.values()):
+            LOG.warning("直通图片与检测报告源文件不一致，"
+                        "跳过 doc2llm 结果回填")
+            return
     output_map = record_doc2pdf_results(
         xlsx_path, pdf_out, input_dir, input_index)
     record_doc2llm_results(
@@ -2857,6 +3138,7 @@ def _apply_solver_chain_env_defaults(
     for attr, env_name in (
         ("docx_solvers", "DOC2LLM_DOCX_SOLVERS"),
         ("pdf_version_chain", "DOC2LLM_PDF_VERSION_CHAIN"),
+        ("merge_images", "DOC2LLM_MERGE_IMAGES"),
     ):
         if getattr(args, attr, None) is not None:
             continue
@@ -2947,8 +3229,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pdf_enabled = bool(getattr(args, "pdf_version_chain", False))
     top_files, member_files = prepare_input_dir(
         outdir / "issues", report_path, input_dir, input_index,
-        skip_docx=docx_enabled, skip_pdf=pdf_enabled)
+        skip_docx=docx_enabled, skip_pdf=pdf_enabled, skip_images=True)
     total = top_files + member_files
+    image_inputs = _direct_image_inputs(input_index)
 
     docx_results: Optional[List[Dict[str, Any]]] = None
     if docx_enabled:
@@ -2985,22 +3268,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _save_state(state_path, state)
         LOG.info("最终路径已写入检测报告: %s", xlsx_path)
 
-    if total == 0:
+    if total == 0 and not image_inputs:
         if docx_results or pdf_results:
             LOG.info("其余问题文件无需进入 doc2pdf，仅整理正常/不支持文件")
         else:
             LOG.warning("未从 issues/ 或压缩包中找到需要转换的问题文件，"
                         "仅整理正常/不支持文件")
+        _sync_direct_images({}, pdf_out)
         finalize_results()
         return 0
     LOG.info("doc2pdf 输入目录: %s", input_dir)
-    LOG.info("  抽取问题文件：issues 顶层 %d 个，压缩包内成员 %d 个，共 %d 个",
-             top_files, member_files, total)
+    LOG.info("  抽取问题文件：issues 顶层 %d 个，压缩包内成员 %d 个，"
+             "共 %d 个；图片直通 %d 个",
+             top_files, member_files, total, len(image_inputs))
 
     # 步骤 3：doc2pdf 预处理（续跑时只转换失败/未完成的文件）
-    LOG.info("=== 步骤 2/4：多模态预处理（doc2pdf --mode llm）===")
-    pdf_rc = _run_doc2pdf_step(
-        args, outdir, input_dir, pdf_out, state, state_path, total)
+    if total == 0:
+        LOG.info("=== 步骤 2/4：仅有图片，跳过 doc2pdf 预处理 ===")
+        pdf_rc = 0
+        _sync_direct_images(image_inputs, pdf_out)
+        _record_doc2pdf_state(
+            state, input_dir, pdf_out, _doc2pdf_settings(args))
+        _save_state(state_path, state)
+    else:
+        LOG.info("=== 步骤 2/4：多模态预处理（doc2pdf --mode llm）===")
+        pdf_rc = _run_doc2pdf_step(
+            args, outdir, input_dir, pdf_out, state, state_path, total)
+        _sync_direct_images(image_inputs, pdf_out)
     output_map = record_doc2pdf_results(
         xlsx_path, pdf_out, input_dir, input_index)
     LOG.info("已回填 doc2pdf 执行结果: %s", xlsx_path)

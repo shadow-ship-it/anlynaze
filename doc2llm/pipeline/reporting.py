@@ -38,6 +38,16 @@ class ReportingWorkflowMixin:
             "calls": self.stats.table_decompose_calls,
             "failures": self.stats.table_decompose_failures,
         }
+        headings = {
+            "plan_b": bool(
+                getattr(self.stats, "image_heading_plan_b_applied", False)
+            ),
+            "toc_headings": self.stats.heading_toc_headings,
+            "rule_headings": self.stats.heading_rule_headings,
+            "llm_headings": self.stats.heading_llm_headings,
+            "gray_blocks": self.stats.heading_gray_blocks,
+            "llm_calls": self.stats.heading_llm_calls,
+        }
         page_reuse = self.stats.page_cache_hits + self.stats.resume_hits
         timing = self.timer.snapshot()
         payload = {
@@ -46,6 +56,7 @@ class ReportingWorkflowMixin:
             "pages": pages,
             "figures": figures,
             "tables": tables,
+            "headings": headings,
             "blocks": dict(sorted(counts.items())),
             "cache": {
                 "enabled": self.cfg.cache,

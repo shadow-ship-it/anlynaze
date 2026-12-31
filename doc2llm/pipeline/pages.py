@@ -7,6 +7,7 @@ from typing import Dict, List, Optional
 from doc2llm.cache import page_cache_key
 from doc2llm.document.alignment import NUMBER_MARKER_RE
 from doc2llm.exceptions import SchemaValidationError
+from doc2llm.formats import is_image_path
 from doc2llm.llm_client.parser import (
     load_page_result,
     parse_page_result,
@@ -28,6 +29,7 @@ from doc2llm.pdf2img.layout import (
 from doc2llm.pdf2img.renderer import RenderedPage
 from doc2llm.schema import (
     FigureBlock,
+    HeadingBlock,
     PageResult,
     ParagraphBlock,
     SCHEMA_VERSION,
@@ -43,6 +45,15 @@ _VISION_RETRY_RULES = """\
 - 本页是扫描页，没有文字候选块：禁止使用 source.block_ids；heading / paragraph 必须把逐字转写内容写进 text（可附 runs）。
 - 有序列表的 items 每项必须保留原文序号前缀（如 "1. "、"（1）"、"[1]"），不要省略或重排。
 - 整页只有一张图片或扫描图像时，必须把可见文字转写为 heading / paragraph / table / list，禁止用 figure 块代替整页内容；页脚页码不要输出。
+- 红头文件顶部的红色文头按正文输出；带序号且文字超过一行的内容按正文输出。
+- 只输出一个 JSON 对象，不要解释。"""
+
+_VISION_TRANSCRIBE_RETRY_RULES = """\
+【上一次输出不合格，请重新完整输出本页 JSON】
+- 本页只做转写和版面提取，禁止输出 heading 块；所有标题行一律输出 paragraph，并用 runs 保留字号与粗体、style.align 保留对齐。
+- 本页没有文字候选块：禁止使用 source.block_ids；paragraph 必须把逐字转写内容写进 text（可附 runs）。
+- 每行单独输出，目录条目保留行首缩进空格与页码；有序列表的 items 每项必须保留原文序号前缀（如 "1. "、"（1）"、"[1]"），不要省略或重排。
+- 整页只有一张图片或扫描图像时，必须把可见文字转写为 paragraph / table / list，禁止用 figure 块代替整页内容；页脚页码不要输出。
 - 红头文件顶部的红色文头按正文输出；带序号且文字超过一行的内容按正文输出。
 - 只输出一个 JSON 对象，不要解释。"""
 
@@ -162,6 +173,27 @@ def _drop_empty_blocks(page: PageResult, warnings: List[Warning]) -> None:
     page.blocks = kept
 
 
+def _from_transcription_page(page: PageResult) -> PageResult:
+    """Plan B 转写阶段不产出标题：模型若仍输出 heading，一律按正文保留。"""
+    blocks = []
+    for block in page.blocks:
+        if isinstance(block, HeadingBlock):
+            blocks.append(
+                ParagraphBlock(
+                    id=block.id,
+                    type="paragraph",
+                    text=block.text,
+                    runs=block.runs,
+                    style=block.style,
+                    source=block.source,
+                )
+            )
+        else:
+            blocks.append(block)
+    page.blocks = blocks
+    return page
+
+
 def fix_table_continuation_marks(page: PageResult, warnings: List[Warning]) -> None:
     """修正模型误标的跨页表格标记。
 
@@ -203,11 +235,19 @@ def fix_table_continuation_marks(page: PageResult, warnings: List[Warning]) -> N
 class PageWorkflowMixin:
     """Page cache, model extraction and page-level fallback."""
 
+    def _image_transcribe_only(self) -> bool:
+        cfg = self.cfg
+        if not bool(getattr(cfg, "image_heading_plan_b", False)):
+            return False
+        paths = cfg.all_input_paths
+        return bool(paths) and all(is_image_path(path) for path in paths)
+
     def _page_fingerprint(self, page_mode: str, context: dict) -> dict:
         open_table = context.get("open_table") or {}
         return {
             "schema_version": SCHEMA_VERSION,
             "prompt_version": PROMPT_VERSION,
+            "image_transcribe": self._image_transcribe_only(),
             "table_prompt_version": TABLE_PROMPT_VERSION,
             "layout_version": LAYOUT_VERSION,
             "model": self.cfg.model,
@@ -333,19 +373,28 @@ class PageWorkflowMixin:
         context: dict,
     ) -> PageResult:
         assert self.client is not None
+        transcribe_only = self._image_transcribe_only()
         prompt = build_page_prompt(
             page_no,
             page_mode,
             layout,
             context,
             decompose=self.cfg.decompose,
+            transcribe_only=transcribe_only,
         )
         raw = self.client.extract_page(prompt, [image_path], page_no=page_no)
         page = self._parse_page_json(raw, page_no)
+        if transcribe_only:
+            page = _from_transcription_page(page)
 
         if page_mode == "vision":
             page = self._apply_vision_checks(
-                page_no, prompt, image_path, page, layout
+                page_no,
+                prompt,
+                image_path,
+                page,
+                layout,
+                transcribe_only=transcribe_only,
             )
 
         page.mode = page_mode
@@ -358,6 +407,8 @@ class PageWorkflowMixin:
         image_path: Path,
         page: PageResult,
         layout: PageLayout,
+        *,
+        transcribe_only: bool = False,
     ) -> PageResult:
         assert self.client is not None
         full_page_image = layout.full_page_image
@@ -375,11 +426,18 @@ class PageWorkflowMixin:
             "；".join(issues[:3]),
         )
         self.stats.page_model_calls += 1
-        retry_prompt = prompt + "\n\n" + _VISION_RETRY_RULES
+        retry_rules = (
+            _VISION_TRANSCRIBE_RETRY_RULES
+            if transcribe_only
+            else _VISION_RETRY_RULES
+        )
+        retry_prompt = prompt + "\n\n" + retry_rules
         raw = self.client.extract_page(
             retry_prompt, [image_path], page_no=page_no
         )
         page = self._parse_page_json(raw, page_no)
+        if transcribe_only:
+            page = _from_transcription_page(page)
         _drop_vision_page_numbers(page)
         issues = _vision_block_issues(
             page, full_page_image=full_page_image
@@ -405,6 +463,7 @@ class PageWorkflowMixin:
     def _extract_batch(self, items: List[dict]) -> Dict[int, PageResult]:
         """Extract several consecutive same-mode pages in one model call."""
         assert self.client is not None
+        transcribe_only = self._image_transcribe_only()
         prompt = build_pages_prompt(
             [
                 {
@@ -416,6 +475,7 @@ class PageWorkflowMixin:
                 for item in items
             ],
             decompose=self.cfg.decompose,
+            transcribe_only=transcribe_only,
         )
         page_nos = [item["page_no"] for item in items]
         raw = self.client.extract_pages(
@@ -439,6 +499,9 @@ class PageWorkflowMixin:
         for item in items:
             page_no = item["page_no"]
             page = pages[page_no]
+            if transcribe_only:
+                page = _from_transcription_page(page)
+                pages[page_no] = page
             if item["mode"] == "vision":
                 prompt_single = build_page_prompt(
                     page_no,
@@ -446,6 +509,7 @@ class PageWorkflowMixin:
                     item["layout"],
                     item["context"],
                     decompose=self.cfg.decompose,
+                    transcribe_only=transcribe_only,
                 )
                 page = self._apply_vision_checks(
                     page_no,
@@ -453,6 +517,7 @@ class PageWorkflowMixin:
                     item["image_path"],
                     page,
                     item["layout"],
+                    transcribe_only=transcribe_only,
                 )
                 pages[page_no] = page
             page.mode = item["mode"]

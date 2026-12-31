@@ -216,13 +216,16 @@ def build_document(
     page_count: int,
     toc_entries: Optional[Sequence[TocEntry]] = None,
     toc_pages: Optional[Sequence[int]] = None,
+    *,
+    fuse_headings: bool = True,
 ) -> Document:
     """Merge page IR, normalize tables, headings and figure text."""
     merge_cross_page_paragraphs(results, warnings)
     blocks: List[Block] = [block for page in results for block in page.blocks]
     blocks = merge_cross_page_tables(blocks, warnings)
     _normalize_tables(blocks, warnings)
-    fuse_heading_levels(blocks, cfg.heading_level_strategy)
+    if fuse_headings:
+        fuse_heading_levels(blocks, cfg.heading_level_strategy)
     if toc_entries:
         apply_toc_levels(blocks, toc_entries, toc_pages or (), warnings)
     demote_deep_headings(blocks, warnings)

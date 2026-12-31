@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, List, Mapping, Optional, Sequence, Tuple
 
 from doc2llm.batch import plan_batch_items, run_batch
 from doc2llm.exceptions import ConfigError
+from doc2llm.formats import IMAGE_SUFFIXES, is_image_path
 from doc2llm.fsutil import ensure_within, is_within, iter_files
 from doc2llm.logger import get_logger
 from doc2llm.pipeline.common import _write_json
@@ -17,8 +18,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, keeps openpyxl optional
 
 log = get_logger()
 
-# 统一目录扫描的输入类型：PDF 走大模型转 Word，Excel 走清理。
-INPUT_SUFFIXES = (".pdf", ".xlsx", ".xlsm")
+# 统一目录扫描的输入类型：PDF/图片走大模型转 Word，Excel 走清理。
+INPUT_SUFFIXES = (".pdf", ".xlsx", ".xlsm") + IMAGE_SUFFIXES
 
 
 @dataclass
@@ -36,7 +37,7 @@ def discover_inputs(
     recursive: bool = False,
     exclude: Optional[Path] = None,
 ) -> Tuple[List[Path], List[Path]]:
-    """Walk ``root`` once and split PDFs from workbooks.
+    """Walk ``root`` once and split PDFs/images from workbooks.
 
     ``exclude`` skips an output subtree so re-runs do not pick up generated
     ``_cleaned`` workbooks.
@@ -61,7 +62,7 @@ def discover_inputs(
         if exclude_abs is not None and is_within(path, exclude_abs):
             continue
         suffix = path.suffix.lower()
-        if suffix == ".pdf":
+        if suffix == ".pdf" or suffix in IMAGE_SUFFIXES:
             pdfs.append(path)
         elif not path.name.startswith("~$"):
             workbooks.append(path)
@@ -105,11 +106,28 @@ def run_directory(
     started_at = datetime.now().astimezone().isoformat(timespec="seconds")
     started = time.perf_counter()
 
+    merge_images = bool(options.get("merge_images"))
     pdf_items = (
-        plan_batch_items(pdfs, root_abs, batch_abs, word_dir) if pdfs else []
+        plan_batch_items(
+            pdfs,
+            root_abs,
+            batch_abs,
+            word_dir,
+            merge_images=merge_images,
+        )
+        if pdfs
+        else []
     )
     if pdf_items:
-        log.info("开始转换 {} 个 PDF", len(pdf_items))
+        if merge_images:
+            grouped = sum(1 for item in pdf_items if item.kind == "image_group")
+            log.info(
+                "开始转换 {} 个输入（其中同目录图片合并 {} 组，合并开关开启）",
+                len(pdf_items),
+                grouped,
+            )
+        else:
+            log.info("开始转换 {} 个 PDF/图片", len(pdf_items))
     pdf_results = run_batch(pdf_items, options, jobs) if pdf_items else []
 
     excel_results: List["BatchResult"] = []
@@ -225,7 +243,14 @@ def _write_failed(
             {
                 "path": str(item.get("source_path") or item.get("source") or ""),
                 "relative_source": str(item.get("source") or ""),
-                "kind": "pdf",
+                "members": list(item.get("members") or []),
+                "kind": (
+                    "image_group"
+                    if item.get("kind") == "image_group"
+                    else "image"
+                    if is_image_path(item.get("source") or "")
+                    else "pdf"
+                ),
                 "error": str(item.get("error") or ""),
                 "duration_seconds": item.get("duration_seconds", 0.0),
             }

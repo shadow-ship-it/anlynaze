@@ -15,10 +15,11 @@ from docx import Document
 from docx.oxml.ns import qn
 
 from doc2llm.exceptions import Doc2LLMError, PreflightError
+from doc2llm.formats import IMAGE_SUFFIXES
 from doc2llm.fsutil import atomic_write_text, ensure_within, iter_files
 from doc2llm.logger import force_utf8_stdio
 
-SUPPORTED_EXTENSIONS = (".pdf", ".docx")
+SUPPORTED_EXTENSIONS = (".pdf", ".docx") + IMAGE_SUFFIXES
 
 
 def _now_iso() -> str:
@@ -91,18 +92,26 @@ def _check_word(path: Path, result: Dict[str, Any]) -> None:
 
 
 def check_file(path: Path, *, relative: Optional[str] = None) -> Dict[str, Any]:
-    """Check whether one PDF or DOCX contains tables and images."""
+    """Check whether one PDF, DOCX or image contains tables and images."""
     suffix = path.suffix.lower()
-    result = _base_result(
-        path,
-        relative or path.name,
-        "pdf" if suffix == ".pdf" else "word",
-    )
+    if suffix == ".pdf":
+        kind = "pdf"
+    elif suffix == ".docx":
+        kind = "word"
+    elif suffix in IMAGE_SUFFIXES:
+        kind = "image"
+    else:
+        kind = "word"
+    result = _base_result(path, relative or path.name, kind)
     try:
         if suffix == ".pdf":
             _check_pdf(path, result)
         elif suffix == ".docx":
             _check_word(path, result)
+        elif suffix in IMAGE_SUFFIXES:
+            result["pages"] = 1
+            result["images"] = 1
+            result["image_pages"] = [1]
         else:
             raise PreflightError(
                 f"仅支持 {', '.join(SUPPORTED_EXTENSIONS)} 文件: {path}"
@@ -140,9 +149,13 @@ def _relative_name(root: Path, path: Path) -> str:
 def _failed_result(
     path: Path, relative: str, suffix: str, exc: Exception
 ) -> Dict[str, Any]:
-    result = _base_result(
-        path, relative, "pdf" if suffix == ".pdf" else "word"
-    )
+    if suffix == ".pdf":
+        kind = "pdf"
+    elif suffix in IMAGE_SUFFIXES:
+        kind = "image"
+    else:
+        kind = "word"
+    result = _base_result(path, relative, kind)
     result["error"] = f"{type(exc).__name__}: {exc}"
     return result
 
@@ -233,11 +246,12 @@ def preflight_path(
     output_path: Optional[Path] = None,
     jobs: int = 1,
 ) -> Dict[str, Any]:
-    """Scan a PDF/DOCX file or directory and write a JSON report.
+    """Scan a PDF/DOCX/image file or directory and write a JSON report.
 
-    The directory scan checks ``.pdf`` and ``.docx`` files. Unreadable files are
-    recorded with ``ok=false`` instead of aborting the whole scan. ``jobs``
-    enables file-level process concurrency; results keep the input order.
+    The directory scan checks ``.pdf``, ``.docx`` and image files. Unreadable
+    files are recorded with ``ok=false`` instead of aborting the whole scan.
+    ``jobs`` enables file-level process concurrency; results keep the input
+    order.
     """
     root = Path(path).expanduser()
     if not root.exists():

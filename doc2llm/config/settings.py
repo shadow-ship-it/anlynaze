@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from doc2llm.exceptions import ConfigError, LLMConfigError, PDFParseError
+from doc2llm.formats import INPUT_SUFFIXES
 
 VALID_MODES = ("auto", "hybrid", "vision")
 VALID_ON_PAGE_ERROR = ("abort", "image", "code", "placeholder")
@@ -44,7 +45,9 @@ class Config:
     max_image_side: int = 2048
     pages: Optional[str] = None
     batch_pages: bool = True
+    merge_images: bool = False
     max_input_tokens: int = 32000
+    input_paths: Tuple[Path, ...] = ()
     workdir: Optional[Path] = None
     resume: bool = False
     dry_run: bool = False
@@ -58,6 +61,7 @@ class Config:
     heading_level_strategy: str = "model"
     toc_heading_levels: bool = False
     title_heading: bool = False
+    image_heading_plan_b: bool = True
     code_table_html: bool = False
     split_levels: Optional[Tuple[int, ...]] = None
     split_output_dir: Optional[Path] = None
@@ -75,6 +79,10 @@ class Config:
 
     def __post_init__(self) -> None:
         self.pdf_path = Path(self.pdf_path).expanduser()
+        if self.input_paths:
+            self.input_paths = tuple(
+                Path(item).expanduser() for item in self.input_paths
+            )
         if self.output_path is not None:
             self.output_path = Path(self.output_path).expanduser()
         if self.workdir is not None:
@@ -100,11 +108,28 @@ class Config:
             return not self.enable_thinking
         return is_qwen3_model(self.model)
 
+    @property
+    def all_input_paths(self) -> Tuple[Path, ...]:
+        if self.input_paths:
+            return tuple(self.input_paths)
+        return (self.pdf_path,)
+
     def validate(self) -> None:
-        if not self.pdf_path.is_file():
-            raise PDFParseError(f"PDF 不存在或不是文件: {self.pdf_path}")
-        if self.pdf_path.suffix.lower() != ".pdf":
-            raise PDFParseError(f"仅支持 PDF 输入: {self.pdf_path}")
+        paths = self.all_input_paths
+        if not paths:
+            raise PDFParseError("没有输入文件")
+        for path in paths:
+            if not path.is_file():
+                raise PDFParseError(f"输入文件不存在或不是文件: {path}")
+            if path.suffix.lower() not in INPUT_SUFFIXES:
+                raise PDFParseError(
+                    f"仅支持 PDF/图片输入（{', '.join(INPUT_SUFFIXES)}）: "
+                    f"{path}"
+                )
+        if len(paths) > 1 and any(
+            path.suffix.lower() == ".pdf" for path in paths
+        ):
+            raise ConfigError("多输入合并仅支持图片文件")
         if self.mode not in VALID_MODES:
             raise ConfigError(f"mode 必须是 {VALID_MODES} 之一，收到 {self.mode!r}")
         if self.on_page_error not in VALID_ON_PAGE_ERROR:
