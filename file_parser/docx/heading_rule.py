@@ -294,7 +294,10 @@ def paragraph_numpr(
     ppr = element.find(w("pPr"))
     num_pr = ppr.find(w("numPr")) if ppr is not None else None
     num_id = _val_child(num_pr, "numId")
-    ilvl = _int_attr(num_pr.find(w("ilvl")) if num_pr is not None else None, "val") or 0
+    direct_ilvl = _int_attr(
+        num_pr.find(w("ilvl")) if num_pr is not None else None, "val"
+    )
+    ilvl = direct_ilvl if direct_ilvl is not None else 0
     if num_id is None and catalog is not None:
         style_id = None
         if ppr is not None:
@@ -307,7 +310,7 @@ def paragraph_numpr(
             if snp is None:
                 continue
             num_id = _val_child(snp, "numId")
-            if ilvl == 0:
+            if direct_ilvl is None:
                 ilvl = _int_attr(snp.find(w("ilvl")), "val") or 0
             break
     if num_id in (None, "", "0"):

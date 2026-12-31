@@ -6,6 +6,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
+from ingestion.detection import (
+    get_cached_detection,
+    real_format_detection_enabled,
+)
+
 from .doc_check_adapter import load_check_report
 from .docx import DocxSolverConfig, load_config, process_docx
 from .docx.capabilities import derive_capabilities
@@ -48,6 +53,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--config", default=None, help="DocxSolverConfig JSON 配置文件"
+    )
+    parser.add_argument(
+        "--real-format-detection", action=argparse.BooleanOptionalAction,
+        default=None,
+        help="按四级真实格式预检并识别 PDF/DOCX 输入（默认优先取报告 checks 快照，"
+             "否则读 DOC2LLM_REAL_FORMAT_DETECTION 或关闭）",
     )
     parser.add_argument(
         "--docx-solvers", action=argparse.BooleanOptionalAction, default=None,
@@ -334,11 +345,39 @@ def _summary(result: Any) -> Dict[str, Any]:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     source = Path(args.input).expanduser()
-    is_pdf = source.suffix.lower() == ".pdf"
     env_file = (
         Path(args.env_file).expanduser() if args.env_file else None
     )
     try:
+        report = load_check_report(
+            Path(args.check_result).expanduser(), source_docx=source
+        )
+        if args.real_format_detection is not None:
+            rf_enabled = bool(args.real_format_detection)
+        elif (
+            isinstance(report.checks, dict)
+            and report.checks.get("real_format_detection") is not None
+        ):
+            rf_enabled = bool(report.checks.get("real_format_detection"))
+        else:
+            rf_enabled = real_format_detection_enabled(env_file=env_file)
+
+        is_pdf = source.suffix.lower() == ".pdf"
+        if rf_enabled:
+            det = get_cached_detection(source)
+            if not det.content_valid or det.encrypted or det.format not in ("pdf", "docx"):
+                raise FileParserError(
+                    f"真实格式不受 file_parser 支持（识别为 {det.format}，"
+                    f"期望可解析的 PDF 或 DOCX，content_valid={det.content_valid}）: {source}"
+                )
+            if det.extension_mismatch:
+                print(
+                    f"提示: 后缀 {det.declared_ext or '无'} 与真实格式 "
+                    f"{det.format} 不一致，已按真实格式处理",
+                    file=sys.stderr,
+                )
+            is_pdf = det.format == "pdf"
+
         if is_pdf:
             pdf_config = load_pdf_config(
                 Path(args.config) if args.config else None,
@@ -351,9 +390,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 env_file=env_file,
             )
             config = _apply_cli_config(config, args)
-        report = load_check_report(
-            Path(args.check_result).expanduser(), source_docx=source
-        )
         if args.dry_run:
             if is_pdf:
                 payload = _pdf_dry_run_payload(source, pdf_config, report)
@@ -409,6 +445,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 model_client=model_client,
                 resume_from=args.from_version,
                 per_source_subdir=args.per_source_subdir,
+                real_format_detection=rf_enabled,
             )
             print(
                 json.dumps(
@@ -441,6 +478,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             model_client=model_client,
             resume_from=args.from_version,
             per_source_subdir=args.per_source_subdir,
+            real_format_detection=rf_enabled,
         )
         print(
             json.dumps(

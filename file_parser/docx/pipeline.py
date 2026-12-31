@@ -36,20 +36,45 @@ def process_docx(
     per_source_subdir: bool = True,
     word: Any = None,
     workdir: Optional[Union[Path, str]] = None,
+    real_format_detection: Optional[bool] = None,
 ) -> VersionChainResult:
     """DOCX 版本链统一入口：检测结果 → v1 表格 → v2 图片 → v3 标题。
 
     ``config.docx_solvers_enabled`` 为总开关；关闭时不执行任何处理趟，
     v0 原件作为最终版本，行为与未启用版本链一致。
     """
-    source = Path(source_docx).expanduser()
-    if source.suffix.lower() != ".docx":
-        raise FileParserError(f"仅支持 .docx 输入: {source}")
-    if not source.is_file():
-        raise FileParserError(f"源文件不存在: {source}")
-    cfg = _resolve_config(config)
-    report = load_check_report(check_result, source_docx=source)
+    from ..real_format import stage_input_for_format
+
+    original_source = Path(source_docx).expanduser()
+    if not original_source.is_file():
+        raise FileParserError(f"源文件不存在: {original_source}")
+    report = load_check_report(check_result, source_docx=original_source)
     resolved_checks = resolve_checks(checks, report.checks)
+    rf_enabled = (
+        bool(real_format_detection)
+        if real_format_detection is not None
+        else bool(getattr(resolved_checks, "real_format_detection", False))
+    )
+    cfg = _resolve_config(config)
+    resolved_out = (
+        Path(out_dir).expanduser()
+        if out_dir is not None
+        else Path.cwd() / "file_parser_output"
+    )
+    source = original_source
+    if rf_enabled:
+        from ingestion.detection import get_cached_detection
+
+        det = get_cached_detection(original_source)
+        if not det.content_valid or det.encrypted or det.format != "docx":
+            raise FileParserError(
+                f"真实格式预检不通过（期望 DOCX，识别为 {det.format}，"
+                f"content_valid={det.content_valid}，encrypted={det.encrypted}）: "
+                f"{original_source}"
+            )
+        source = stage_input_for_format(original_source, ".docx", resolved_out)
+    elif original_source.suffix.lower() != ".docx":
+        raise FileParserError(f"仅支持 .docx 输入: {original_source}")
     if (
         bool(getattr(cfg, "enable_heading_rule_inference", False))
         and resolved_checks is not None
@@ -66,11 +91,6 @@ def process_docx(
     else:
         passes_to_run = list(passes)
 
-    resolved_out = (
-        Path(out_dir).expanduser()
-        if out_dir is not None
-        else Path.cwd() / "file_parser_output"
-    )
     resolved_codec = codec or DocxCodec(allow_signed=bool(cfg.allow_signed_docx))
 
     own_rechecker: Optional[DocCheckRechecker] = None

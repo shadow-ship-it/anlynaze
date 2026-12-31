@@ -186,22 +186,43 @@ def process_pdf(
     word: Any = None,
     workdir: Optional[Union[Path, str]] = None,
     mineru_client: Optional[Any] = None,
+    real_format_detection: Optional[bool] = None,
 ) -> VersionChainResult:
     """PDF 版本链入口：阶段 1 生成 A 页代码基线 / B 页占位的 v0 docx。"""
-    source = Path(source_pdf).expanduser()
-    if source.suffix.lower() != ".pdf":
-        raise FileParserError(f"仅支持 .pdf 输入: {source}")
-    if not source.is_file():
-        raise FileParserError(f"源文件不存在: {source}")
-    cfg = _resolve_config(config)
-    report = load_check_report(check_result, source_docx=source)
-    passes_to_run = (
-        list(passes) if passes is not None else default_pdf_passes()
+    from ..real_format import stage_input_for_format
+
+    original_source = Path(source_pdf).expanduser()
+    if not original_source.is_file():
+        raise FileParserError(f"源文件不存在: {original_source}")
+    report = load_check_report(check_result, source_docx=original_source)
+    resolved_checks = resolve_checks(checks, report.checks)
+    rf_enabled = (
+        bool(real_format_detection)
+        if real_format_detection is not None
+        else bool(getattr(resolved_checks, "real_format_detection", False))
     )
+    cfg = _resolve_config(config)
     resolved_out = (
         Path(out_dir).expanduser()
         if out_dir is not None
         else Path.cwd() / "file_parser_output"
+    )
+    source = original_source
+    if rf_enabled:
+        from ingestion.detection import get_cached_detection
+
+        det = get_cached_detection(original_source)
+        if not det.content_valid or det.encrypted or det.format != "pdf":
+            raise FileParserError(
+                f"真实格式预检不通过（期望 PDF，识别为 {det.format}，"
+                f"content_valid={det.content_valid}，encrypted={det.encrypted}）: "
+                f"{original_source}"
+            )
+        source = stage_input_for_format(original_source, ".pdf", resolved_out)
+    elif original_source.suffix.lower() != ".pdf":
+        raise FileParserError(f"仅支持 .pdf 输入: {original_source}")
+    passes_to_run = (
+        list(passes) if passes is not None else default_pdf_passes()
     )
     resolved_codec = codec or DocxCodec(
         allow_signed=bool(cfg.allow_signed_docx)
@@ -209,7 +230,7 @@ def process_pdf(
     own_rechecker: Optional[DocCheckRechecker] = None
     if rechecker is None and bool(getattr(cfg, "recheck_enabled", True)):
         own_rechecker = DocCheckRechecker(
-            checks=resolve_checks(checks, report.checks),
+            checks=resolved_checks,
             word=word,
             workdir=Path(workdir) if workdir is not None else None,
         )
