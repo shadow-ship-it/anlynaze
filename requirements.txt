@@ -1,0 +1,26 @@
+# 基础依赖
+Pillow>=9.0
+pypdf>=3.0
+cryptography>=3.4
+
+# Windows COM（Word / PowerPoint / WPS）
+pywin32>=305; sys_platform == "win32"
+
+# AES 加密 ZIP（可选，遇到 AES ZIP 时必需；纯 Python，跨平台）
+pyzipper>=0.3.6
+
+# doc_check.py 文档质量检测
+python-docx>=1.0
+openpyxl>=3.1
+pdfplumber>=0.11
+xlrd>=2.0
+
+# 1.25+ 的 _mupdf.pyd 在部分 Windows 环境加载时报 0xc000007b
+pymupdf>=1.24,<1.25
+pydantic>=2.7,<3
+openai>=1.40,<2
+httpx>=0.26,<1
+lxml>=5.0
+tenacity>=8.2
+loguru>=0.7
+python-dotenv>=1.0
